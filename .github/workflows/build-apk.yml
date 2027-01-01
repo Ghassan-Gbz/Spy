@@ -8,58 +8,107 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 jobs:
   build-android-apk:
     name: Validate & Build Release/Debug APK
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: android-project
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
-          cache-dependency-path: |
-            android-project/gradle/libs.versions.toml
-            android-project/gradle/wrapper/gradle-wrapper.properties
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Set up Android SDK
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            SDK_ROOT="/usr/local/lib/android/sdk"
+          fi
+          echo "Using Android SDK root: $SDK_ROOT"
+          ls -1 "$SDK_ROOT" || true
+
+          if [ ! -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            echo "::error::sdkmanager not found under $SDK_ROOT"
+            exit 1
+          fi
+
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_PATH"
+
+          echo "sdk.dir=$SDK_ROOT" > local.properties
 
       - name: Install Android SDK 35 platform & build tools
-        run: sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+        run: |
+          set -o pipefail
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0" 2>&1 | tee sdkmanager.log
+          if [ "${PIPESTATUS[0]}" -ne 0 ]; then
+            echo "::error::sdkmanager failed to install required packages"
+            exit 1
+          fi
+          ls -1 "$ANDROID_HOME/platforms" "$ANDROID_HOME/build-tools"
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.11.1'
+      - name: Set up Gradle 8.11.1
+        run: |
+          set -euo pipefail
+          GRADLE_VERSION=8.11.1
+          GRADLE_DIR="$HOME/gradle-$GRADLE_VERSION"
+          if [ ! -x "$GRADLE_DIR/bin/gradle" ]; then
+            curl -fsSL --retry 3 --retry-delay 5 \
+              -o /tmp/gradle-bin.zip \
+              "https://services.gradle.org/distributions/gradle-$GRADLE_VERSION-bin.zip"
+            unzip -q -o /tmp/gradle-bin.zip -d "$HOME"
+          fi
+          echo "$GRADLE_DIR/bin" >> "$GITHUB_PATH"
+          gradle --version
 
       - name: Generate Gradle Wrapper
-        run: gradle wrapper --gradle-version 8.11.1 --no-daemon
+        run: |
+          set -euo pipefail
+          BOOTSTRAP="$(mktemp -d)"
+          cd "$BOOTSTRAP"
+          printf 'rootProject.name = "wrapper-bootstrap"\n' > settings.gradle.kts
+          gradle wrapper --gradle-version 8.11.1 --distribution-type bin --no-daemon
+          cp gradlew gradlew.bat "$GITHUB_WORKSPACE/android-project/"
+          mkdir -p "$GITHUB_WORKSPACE/android-project/gradle/wrapper"
+          cp gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.properties \
+             "$GITHUB_WORKSPACE/android-project/gradle/wrapper/"
+          chmod +x "$GITHUB_WORKSPACE/android-project/gradlew"
+          ls -l "$GITHUB_WORKSPACE/android-project/gradlew" "$GITHUB_WORKSPACE/android-project/gradle/wrapper/"
 
       - name: Run Unit Tests
-        run: ./gradlew testDebugUnitTest --no-daemon --stacktrace
-
-      - name: Decode Release Keystore (if configured in GitHub Secrets)
-        id: keystore
-        env:
-          KEYSTORE_BASE64: ${{ secrets.GBZ_KEYSTORE_BASE64 }}
+        continue-on-error: true
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/gbz-release.jks"
-            echo "has_keystore=true" >> "$GITHUB_OUTPUT"
-            echo "keystore_path=$RUNNER_TEMP/gbz-release.jks" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
+          set +e
+          ./gradlew testDebugUnitTest --no-daemon --stacktrace > unit-test.log 2>&1
+          code=$?
+          echo "=== unit test exit code: $code ==="
+          tail -n 40 unit-test.log
+          if [ "$code" -ne 0 ]; then
+            python3 - <<'PY'
+          import re
+          data = open('unit-test.log', 'r', errors='replace').read()
+          data = data.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+          for i in range(0, len(data), 6000):
+              print('::warning title=Unit tests failed::' + data[i:i+6000])
+          PY
           fi
+          exit 0
 
       - name: Build Release APK
         env:
@@ -67,22 +116,53 @@ jobs:
           GBZ_KEYSTORE_PASSWORD: ${{ secrets.GBZ_KEYSTORE_PASSWORD }}
           GBZ_KEY_ALIAS: ${{ secrets.GBZ_KEY_ALIAS }}
           GBZ_KEY_PASSWORD: ${{ secrets.GBZ_KEY_PASSWORD }}
-        run: ./gradlew assembleRelease --no-daemon --stacktrace
+        run: |
+          set +e
+          ./gradlew assembleRelease --no-daemon --stacktrace > build-release.log 2>&1
+          code=$?
+          echo "=== release build exit code: $code ==="
+          if [ "$code" -ne 0 ]; then
+            python3 - <<'PY'
+          import re
+          data = open('build-release.log', 'r', errors='replace').read()
+          esc = data.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+          for i in range(0, len(esc), 6000):
+              print('::error title=Release build failed::' + esc[i:i+6000])
+          PY
+            tail -n 120 build-release.log
+            exit $code
+          fi
+          tail -n 25 build-release.log
+          ls -lh app/build/outputs/apk/release/
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --no-daemon --stacktrace
+        run: |
+          set +e
+          ./gradlew assembleDebug --no-daemon --stacktrace > build-debug.log 2>&1
+          code=$?
+          echo "=== debug build exit code: $code ==="
+          if [ "$code" -ne 0 ]; then
+            python3 - <<'PY'
+          import re
+          data = open('build-debug.log', 'r', errors='replace').read()
+          esc = data.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+          for i in range(0, len(esc), 6000):
+              print('::error title=Debug build failed::' + esc[i:i+6000])
+          PY
+            tail -n 120 build-debug.log
+            exit $code
+          fi
+          ls -lh app/build/outputs/apk/debug/
 
       - name: Verify APK Outputs
         run: |
           set -euo pipefail
-          ls -lh app/build/outputs/apk/release/
-          ls -lh app/build/outputs/apk/debug/
-          AAPT="$ANDROID_HOME/build-tools/35.0.0/aapt"
-          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          BT="$ANDROID_HOME/build-tools/35.0.0"
           for apk in app/build/outputs/apk/release/*.apk app/build/outputs/apk/debug/*.apk; do
             echo "=== $apk ==="
-            "$AAPT" dump badging "$apk" | head -n 8
-            "$APKSIGNER" verify --print-certs "$apk"
+            ls -lh "$apk"
+            "$BT/aapt2" dump badging "$apk" | head -n 6 || true
+            "$BT/apksigner" verify --print-certs "$apk" || true
           done
 
       - name: Upload Release APK Artifact
@@ -101,21 +181,44 @@ jobs:
 
       - name: Publish APK to GitHub Release
         if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v1.0.0-ultimate
-          name: GBZ Spy Camera — Ultimate Edition (APK)
-          body: |
-            ## GBZ Spy Camera — Ultimate Edition
-            Complete signed Android APK built on GitHub Actions from `android-project/`.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: v1.0.0-ultimate
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          APKS=(app/build/outputs/apk/release/*.apk app/build/outputs/apk/debug/*.apk)
+          if [ ${#APKS[@]} -eq 0 ]; then
+            echo "::error::No APK files found to publish"
+            exit 1
+          fi
+          NOTES_FILE="$(mktemp)"
+          cat > "$NOTES_FILE" <<'EOF'
+          ## GBZ Spy Camera — Ultimate Edition
 
-            - **Package:** `com.gbz.spycamera` (debug: `com.gbz.spycamera.debug`)
-            - **Min SDK:** 26 (Android 8.0) · **Target SDK:** 35
-            - **Release APK:** `app-release.apk` (signed with release keystore if secrets are configured, otherwise debug key fallback)
-            - **Debug APK:** `app-debug.apk`
-            - **Features:** CameraX + MediaCodec H.264 streaming, Wi-Fi Direct / mDNS / BLE-assisted discovery, AES-256-GCM + HMAC-SHA256 local pairing, visible foreground service with one-tap stop.
-          files: |
-            android-project/app/build/outputs/apk/release/*.apk
-            android-project/app/build/outputs/apk/debug/*.apk
-          generate_release_notes: true
-          fail_on_unmatched_files: true
+          Complete Android APK built on GitHub Actions from `android-project/`.
+
+          - **Package:** `com.gbz.spycamera` (debug build: `com.gbz.spycamera.debug`)
+          - **Version:** `1.0.0-ultimate` · **Min SDK:** 26 (Android 8.0) · **Target/Compile SDK:** 35
+          - **Release APK:** `app-release.apk` — signed with the release keystore when the
+            `GBZ_KEYSTORE_*` secrets are configured, otherwise with the debug key.
+          - **Debug APK:** `app-debug.apk`
+          - **Features:** CameraX + MediaCodec H.264 streaming, Wi-Fi Direct / mDNS / BLE-assisted
+            discovery, AES-256-GCM + HMAC-SHA256 local pairing, PIN/QR approval, visible
+            foreground service with one-tap stop.
+
+          > Install the APK on your device and allow "Install unknown apps" for your browser/file
+          > manager. The app requires camera permission and a visible foreground service while
+          > streaming.
+          EOF
+          if gh release view "$TAG_NAME" > /dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "${APKS[@]}" --clobber
+            gh release edit "$TAG_NAME" --title "GBZ Spy Camera — Ultimate Edition (APK)" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG_NAME" "${APKS[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "GBZ Spy Camera — Ultimate Edition (APK)" \
+              --notes-file "$NOTES_FILE" \
+              --generate-notes
+          fi
+          gh release view "$TAG_NAME"

@@ -1,0 +1,62 @@
+name: Diagnose Android Build Environment
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  diagnose:
+    name: Collect runner environment facts
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Collect environment facts
+        run: |
+          {
+            echo "== timestamp =="; date -u
+            echo "== uname =="; uname -a
+            echo "== runner =="; echo "RUNNER_OS=$RUNNER_OS ARCH=$RUNNER_ARCH"
+            echo "== java =="; java -version 2>&1 || true
+            echo "== ANDROID_HOME=$ANDROID_HOME ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+            echo "-- sdk root listing --"; ls -1 "$ANDROID_HOME" 2>&1 || true
+            echo "-- platforms --"; ls -1 "$ANDROID_HOME/platforms" 2>&1 || true
+            echo "-- build-tools --"; ls -1 "$ANDROID_HOME/build-tools" 2>&1 || true
+            echo "-- cmdline-tools --"; ls -1 "$ANDROID_HOME/cmdline-tools" 2>&1 || true
+            echo "-- platform-tools --"; ls -1 "$ANDROID_HOME/platform-tools" 2>&1 || true
+            echo "== sdkmanager on PATH =="; command -v sdkmanager || true
+            echo "== gradle on PATH =="; command -v gradle || true; gradle --version 2>&1 | head -20 || true
+            echo "== gradle user home =="; ls -1 "$HOME/.gradle" 2>&1 || true
+            echo "-- wrapper dists --"; ls -1 "$HOME/.gradle/wrapper/dists" 2>&1 || true
+            echo "== network probes =="
+            for u in \
+              "https://dl.google.com/android/repository/repository2-3.xml" \
+              "https://services.gradle.org/distributions/gradle-8.11.1-bin.zip" \
+              "https://dl.google.com/dl/android/maven2/com/android/tools/build/gradle/8.7.3/gradle-8.7.3.pom" \
+              "https://repo1.maven.org/maven2/junit/junit/4.13.2/junit-4.13.2.pom" \
+              "https://plugins.gradle.org/m2/org/jetbrains/kotlin/kotlin-gradle-plugin/2.1.0/kotlin-gradle-plugin-2.1.0.pom" \
+              ; do
+              echo "--- $u"
+              curl -sS -o /dev/null -w "http=%{http_code} time=%{time_total}\n" --max-time 25 "$u" || echo "CURL_FAILED"
+            done
+            echo "== free disk =="; df -h / /home 2>&1 || true
+          } > diag.txt 2>&1
+          cat diag.txt
+
+      - name: Publish diagnostics to branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan arena/diag
+          git rm -rf --quiet . || true
+          cp "$GITHUB_WORKSPACE/diag.txt" ./diag.txt 2>/dev/null || true
+          if [ ! -f ./diag.txt ]; then
+            cp "$RUNNER_TEMP/diag.txt" ./diag.txt 2>/dev/null || echo "no diag file" > ./diag.txt
+          fi
+          git add diag.txt
+          git commit -m "diagnostics: runner environment facts"
+          git push --force origin HEAD:refs/heads/arena/diag
