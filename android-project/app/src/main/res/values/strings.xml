@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">GBZ Spy Camera</string>
+    <string name="developer_credit">Developed by Ghassan Bin Zia</string>
+    <string name="notification_channel_streaming">Active Camera Streaming</string>
+    <string name="notification_channel_desc">Displays a persistent visible indicator whenever this device is streaming live camera video.</string>
+    <string name="action_stop_streaming">Stop Streaming</string>
+</resources>
