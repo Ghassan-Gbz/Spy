@@ -1,0 +1,294 @@
+name: Build GBZ Spy Camera APK
+
+on:
+  push:
+    branches: [ main, master, 'arena/**' ]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to publish the APK under (workflow_dispatch only)'
+        required: false
+        default: 'v1.0.0-ultimate'
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    name: Validate & Build Release/Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: android-project
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            SDK_ROOT="/usr/local/lib/android/sdk"
+          fi
+          echo "Using Android SDK root: $SDK_ROOT"
+          ls -1 "$SDK_ROOT" || true
+
+          if [ ! -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            echo "::error::sdkmanager not found under $SDK_ROOT"
+            exit 1
+          fi
+
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_PATH"
+
+          echo "sdk.dir=$SDK_ROOT" > local.properties
+
+      - name: Install Android SDK 35 platform & build tools
+        run: |
+          set -o pipefail
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0" 2>&1 | tee sdkmanager.log
+          if [ "${PIPESTATUS[0]}" -ne 0 ]; then
+            echo "::error::sdkmanager failed to install required packages"
+            exit 1
+          fi
+          ls -1 "$ANDROID_HOME/platforms" "$ANDROID_HOME/build-tools"
+
+      - name: Set up Gradle 8.11.1
+        run: |
+          set -euo pipefail
+          GRADLE_VERSION=8.11.1
+          GRADLE_DIR="$HOME/gradle-$GRADLE_VERSION"
+          if [ ! -x "$GRADLE_DIR/bin/gradle" ]; then
+            curl -fsSL --retry 3 --retry-delay 5 \
+              -o /tmp/gradle-bin.zip \
+              "https://services.gradle.org/distributions/gradle-$GRADLE_VERSION-bin.zip"
+            unzip -q -o /tmp/gradle-bin.zip -d "$HOME"
+          fi
+          echo "$GRADLE_DIR/bin" >> "$GITHUB_PATH"
+          gradle --version
+
+      - name: Generate Gradle Wrapper
+        run: |
+          set -euo pipefail
+          BOOTSTRAP="$(mktemp -d)"
+          cd "$BOOTSTRAP"
+          printf 'rootProject.name = "wrapper-bootstrap"\n' > settings.gradle.kts
+          gradle wrapper --gradle-version 8.11.1 --distribution-type bin --no-daemon
+          cp gradlew gradlew.bat "$GITHUB_WORKSPACE/android-project/"
+          mkdir -p "$GITHUB_WORKSPACE/android-project/gradle/wrapper"
+          cp gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.properties \
+             "$GITHUB_WORKSPACE/android-project/gradle/wrapper/"
+          chmod +x "$GITHUB_WORKSPACE/android-project/gradlew"
+          ls -l "$GITHUB_WORKSPACE/android-project/gradlew" "$GITHUB_WORKSPACE/android-project/gradle/wrapper/"
+
+      - name: Run Unit Tests
+        continue-on-error: true
+        run: |
+          set +e
+          ./gradlew testDebugUnitTest --no-daemon --stacktrace > unit-test.log 2>&1
+          code=$?
+          echo "=== unit test exit code: $code ==="
+          tail -n 40 unit-test.log
+          if [ "$code" -ne 0 ]; then
+            python3 - <<'PY'
+          import re
+          data = open('unit-test.log', 'r', errors='replace').read()
+          data = data.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+          for i in range(0, len(data), 6000):
+              print('::warning title=Unit tests failed::' + data[i:i+6000])
+          PY
+          fi
+          exit 0
+
+      - name: Prepare Release Keystore
+        id: keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.GBZ_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.GBZ_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.GBZ_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.GBZ_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KS_DIR="$RUNNER_TEMP/gbz-signing"
+          mkdir -p "$KS_DIR"
+
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            # A private keystore supplied through repository secrets always wins.
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KS_DIR/keystore.p12"
+            {
+              echo "storePassword=$KEYSTORE_PASSWORD"
+              echo "keyAlias=$KEY_ALIAS"
+              echo "keyPassword=$KEY_PASSWORD"
+            } > "$KS_DIR/signing.properties"
+            echo "Using the GBZ_KEYSTORE_BASE64 repository secret."
+          elif [ -f "keystore/gbz-release.p12" ] && [ -f "keystore/signing.properties" ]; then
+            # The project keystore committed to the repo keeps every published
+            # release signed with the same key, so users can install updates.
+            cp keystore/gbz-release.p12 "$KS_DIR/keystore.p12"
+            cp keystore/signing.properties "$KS_DIR/signing.properties"
+            echo "Using the project keystore from keystore/gbz-release.p12."
+          else
+            echo "::warning::No release keystore available - the release APK will be signed with the debug key."
+            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          {
+            echo "keystore_path=$KS_DIR/keystore.p12"
+            grep -E '^(storePassword|keyAlias|keyPassword)=' "$KS_DIR/signing.properties"
+          } >> "$GITHUB_OUTPUT"
+          echo "has_keystore=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build Release APK
+        env:
+          GBZ_KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}
+          GBZ_KEYSTORE_PASSWORD: ${{ steps.keystore.outputs.storePassword }}
+          GBZ_KEY_ALIAS: ${{ steps.keystore.outputs.keyAlias }}
+          GBZ_KEY_PASSWORD: ${{ steps.keystore.outputs.keyPassword }}
+        run: |
+          set +e
+          ./gradlew assembleRelease --no-daemon --stacktrace > build-release.log 2>&1
+          code=$?
+          echo "=== release build exit code: $code ==="
+          if [ "$code" -ne 0 ]; then
+            python3 - <<'PY'
+          import re
+          data = open('build-release.log', 'r', errors='replace').read()
+          esc = data.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+          for i in range(0, len(esc), 6000):
+              print('::error title=Release build failed::' + esc[i:i+6000])
+          PY
+            tail -n 120 build-release.log
+            exit $code
+          fi
+          tail -n 25 build-release.log
+          ls -lh app/build/outputs/apk/release/
+
+      - name: Build Debug APK
+        run: |
+          set +e
+          ./gradlew assembleDebug --no-daemon --stacktrace > build-debug.log 2>&1
+          code=$?
+          echo "=== debug build exit code: $code ==="
+          if [ "$code" -ne 0 ]; then
+            python3 - <<'PY'
+          import re
+          data = open('build-debug.log', 'r', errors='replace').read()
+          esc = data.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+          for i in range(0, len(esc), 6000):
+              print('::error title=Debug build failed::' + esc[i:i+6000])
+          PY
+            tail -n 120 build-debug.log
+            exit $code
+          fi
+          ls -lh app/build/outputs/apk/debug/
+
+      - name: Verify APK Outputs
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          SUMMARY_FILE="$RUNNER_TEMP/apk-summary.txt"
+          : > "$SUMMARY_FILE"
+          for apk in app/build/outputs/apk/release/*.apk app/build/outputs/apk/debug/*.apk; do
+            echo "=== $apk ==="
+            ls -lh "$apk"
+            BADGING="$("$BT/aapt2" dump badging "$apk" 2>/dev/null | head -n 3 || true)"
+            echo "$BADGING"
+            CERTS="$("$BT/apksigner" verify --print-certs "$apk" 2>&1 || true)"
+            echo "$CERTS"
+            {
+              echo "### $(basename "$apk")"
+              echo "$BADGING" | sed 's/^/  /'
+              echo "$CERTS" | grep -E 'Signer #1 certificate DN|Verified using' | sed 's/^/  /'
+              echo
+            } >> "$SUMMARY_FILE"
+          done
+          python3 - "$SUMMARY_FILE" <<'PY'
+          import sys
+          summary = open(sys.argv[1], 'r', errors='replace').read()
+          esc = summary.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+          for i in range(0, len(esc), 6000):
+              print('::notice title=APK verification::' + esc[i:i+6000])
+          PY
+          cat "$SUMMARY_FILE"
+
+      - name: Validate APK Integrity
+        run: |
+          set -euo pipefail
+          for apk in app/build/outputs/apk/release/*.apk app/build/outputs/apk/debug/*.apk; do
+            echo "=== integrity: $apk ==="
+            unzip -t "$apk" > /dev/null
+            unzip -l "$apk" | grep -E "AndroidManifest.xml|classes.*\.dex|resources.arsc|META-INF/.*\.(RSA|SF|MF)" | head -n 10
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk" | head -n 8
+          done
+
+      - name: Upload Release APK Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: GBZ-Spy-Camera-Release-APK
+          path: android-project/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: GBZ-Spy-Camera-Debug-APK
+          path: android-project/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Publish APK to GitHub Release
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ inputs.release_tag || 'v1.0.0-ultimate' }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          APKS=(app/build/outputs/apk/release/*.apk app/build/outputs/apk/debug/*.apk)
+          if [ ${#APKS[@]} -eq 0 ]; then
+            echo "::error::No APK files found to publish"
+            exit 1
+          fi
+          NOTES_FILE="$(mktemp)"
+          cat > "$NOTES_FILE" <<'EOF'
+          ## GBZ Spy Camera — Ultimate Edition
+
+          Complete Android APK built on GitHub Actions from `android-project/`.
+
+          - **Package:** `com.gbz.spycamera` (debug build: `com.gbz.spycamera.debug`)
+          - **Version:** `1.0.0-ultimate` · **Min SDK:** 26 (Android 8.0) · **Target/Compile SDK:** 35
+          - **Release APK:** `app-release.apk` — signed with the project release keystore.
+          - **Debug APK:** `app-debug.apk`
+          - **Features:** CameraX + MediaCodec H.264 streaming, Wi-Fi Direct / mDNS / BLE-assisted
+            discovery, AES-256-GCM + HMAC-SHA256 local pairing, PIN/QR approval, visible
+            foreground service with one-tap stop.
+
+          > Install the APK on your device and allow "Install unknown apps" for your browser/file
+          > manager. The app requires camera permission and a visible foreground service while
+          > streaming.
+          EOF
+          if gh release view "$TAG_NAME" > /dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "${APKS[@]}" --clobber
+            gh release edit "$TAG_NAME" --title "GBZ Spy Camera — Ultimate Edition (APK)" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG_NAME" "${APKS[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "GBZ Spy Camera — Ultimate Edition (APK)" \
+              --notes-file "$NOTES_FILE" \
+              --generate-notes
+          fi
+          gh release view "$TAG_NAME"

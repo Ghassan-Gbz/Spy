@@ -28,6 +28,11 @@ android {
             val keystorePath = System.getenv("GBZ_KEYSTORE_PATH")
             if (!keystorePath.isNullOrBlank() && File(keystorePath).exists()) {
                 storeFile = File(keystorePath)
+                storeType = if (keystorePath.endsWith(".p12") || keystorePath.endsWith(".pfx")) {
+                    "PKCS12"
+                } else {
+                    "JKS"
+                }
                 storePassword = System.getenv("GBZ_KEYSTORE_PASSWORD")
                 keyAlias = System.getenv("GBZ_KEY_ALIAS")
                 keyPassword = System.getenv("GBZ_KEY_PASSWORD")
@@ -101,6 +106,8 @@ dependencies {
     implementation(libs.zxing.core)
 
     testImplementation(libs.junit)
+    // org.json is stubbed in local unit tests; use the real implementation on the JVM.
+    testImplementation(libs.json)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     debugImplementation(libs.androidx.ui.tooling)

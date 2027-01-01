@@ -26,5 +26,20 @@ GBZ Spy Camera turns two Android phones into a local, encrypted, low-latency rem
 - Mandatory visible `CameraStreamingForegroundService` notification with instant **Stop Streaming** action.
 - Zero covert background capture and zero external servers.
 
+## Building the APK
+The repository root ships a GitHub Actions workflow (`.github/workflows/build-apk.yml`)
+that builds, verifies and publishes the APKs automatically. To build locally:
+
+```bash
+echo "sdk.dir=$ANDROID_HOME" > local.properties
+gradle wrapper --gradle-version 8.11.1   # the repo intentionally has no committed ./gradlew
+./gradlew assembleRelease                # app/build/outputs/apk/release/app-release.apk
+./gradlew assembleDebug                  # app/build/outputs/apk/debug/app-debug.apk
+```
+
+Signing uses `keystore/gbz-release.p12` (see `keystore/README.md`) unless the
+`GBZ_KEYSTORE_PATH` / `GBZ_KEYSTORE_PASSWORD` / `GBZ_KEY_ALIAS` / `GBZ_KEY_PASSWORD`
+environment variables point at your own key.
+
 ---
 *Developed by Ghassan Bin Zia*
