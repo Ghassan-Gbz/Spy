@@ -1,0 +1,25 @@
+# Local scratch / secrets - never commit
+.secrets/
+*.local
+.env
+.env.*
+
+# Build output
+node_modules/
+dist/
+build/
+.gradle/
+*.apk
+*.aab
+*.jks
+*.keystore
+*.p12
+# ...except the project release keystore, which is intentionally committed so
+# every published APK is signed with the same key (see keystore/README.md).
+!android-project/keystore/gbz-release.p12
+
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store
+*.iml
