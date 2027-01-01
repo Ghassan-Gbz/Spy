@@ -226,6 +226,16 @@ jobs:
           PY
           cat "$SUMMARY_FILE"
 
+      - name: Validate APK Integrity
+        run: |
+          set -euo pipefail
+          for apk in app/build/outputs/apk/release/*.apk app/build/outputs/apk/debug/*.apk; do
+            echo "=== integrity: $apk ==="
+            unzip -t "$apk" > /dev/null
+            unzip -l "$apk" | grep -E "AndroidManifest.xml|classes.*\.dex|resources.arsc|META-INF/.*\.(RSA|SF|MF)" | head -n 10
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk" | head -n 8
+          done
+
       - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v6
         with:
